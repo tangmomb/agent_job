@@ -129,7 +129,8 @@ def collect_batch(client: Mistral, tracker: Tracker, report: dict, apply_levels:
     if not BATCH_STATE.exists():
         return False
     state = json.loads(BATCH_STATE.read_text(encoding="utf-8"))
-    job = client.batch.jobs.get(job_id=state["job_id"], inline=True)
+    # pas d'inline : au-delà d'une certaine taille l'API refuse (422) ; le résultat se lit dans output_file
+    job = client.batch.jobs.get(job_id=state["job_id"])
     if job.status in ("QUEUED", "RUNNING"):
         console.print(f"Lot {job.id} en cours ({job.completed_requests or 0}/{job.total_requests}).")
         report["lot"] = f"en cours ({job.completed_requests or 0}/{job.total_requests})"
@@ -191,6 +192,18 @@ def collect_batch(client: Mistral, tracker: Tracker, report: dict, apply_levels:
 
     if job.status != "SUCCESS":
         report.setdefault("incidents", []).append(f"lot {job.id} : {job.status}")
+    if job.failed_requests and job.error_file:  # ex. 402 plafond de dépenses Mistral atteint
+        try:
+            first = json.loads(client.files.download(file_id=job.error_file).read().decode("utf-8").splitlines()[0])
+            resp = first.get("response") or {}
+            body = resp.get("body")
+            msg = json.loads(body).get("message", body) if isinstance(body, str) else (body or {}).get("message", "")
+            why = f"HTTP {resp.get('status_code')} : {msg}"
+        except Exception as e:
+            why = f"détail illisible ({type(e).__name__})"
+        incident = f"lot {job.id} : {job.failed_requests}/{job.total_requests} requêtes en échec, {why}"
+        report.setdefault("incidents", []).append(incident)
+        console.print(f"[red]{incident}")
     report["lot"] = f"{done} évaluées, {retained} retenues ({job.status})"
     BATCH_STATE.unlink()
     return False
